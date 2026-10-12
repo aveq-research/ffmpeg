@@ -58,10 +58,7 @@
 #endif
 
 #if VP_MV_POC_NORMALIZATION
-// videoparser: VP9 hidden frame accumulation (legacy mode) replicates the
-// VP9Hidden_FrmStat behavior of the legacy parser; its state is in VP9Context
-
-// videoparser: Copy SharedFrameInfo stats
+// videoparser: Copy the motion statistics
 static void copy_shared_frame_stats(SharedFrameInfo *dst, const SharedFrameInfo *src) {
     dst->mv_length = src->mv_length;
     dst->mv_sum_sqr = src->mv_sum_sqr;
@@ -78,7 +75,7 @@ static void copy_shared_frame_stats(SharedFrameInfo *dst, const SharedFrameInfo 
     dst->frame_distance = src->frame_distance;
 }
 
-// videoparser: Apply FrameDistance division to stats (legacy normalization)
+// videoparser: Divide the motion sums by the frame distance (legacy normalization)
 static void apply_frame_distance_division(SharedFrameInfo *sf, int frame_distance) {
     if (frame_distance > 0) {
         sf->mv_length /= frame_distance;
@@ -89,6 +86,48 @@ static void apply_frame_distance_division(SharedFrameInfo *sf, int frame_distanc
         sf->mv_y_sum_sqr /= frame_distance;
         sf->mv_length_diff /= frame_distance;
         sf->mv_diff_sum_sqr /= frame_distance;
+    }
+}
+
+// videoparser: Timestamp of a packet for the legacy frame distance. The
+// superframe split clears the PTS of invisible frames. The legacy demuxer
+// gave such a frame the end time of the previous packet (its timestamp plus
+// its duration), which can differ from the PTS of the superframe by rounding.
+static int64_t vp_legacy_pts(VP9Context *s, const AVPacket *pkt)
+{
+    int64_t pts = pkt->pts;
+
+    if (pts == AV_NOPTS_VALUE)
+        pts = s->vp_legacy_next_pts != AV_NOPTS_VALUE ? s->vp_legacy_next_pts : pkt->dts;
+    s->vp_legacy_next_pts = pts != AV_NOPTS_VALUE ? pts + pkt->duration : AV_NOPTS_VALUE;
+    return pts;
+}
+
+// videoparser: Update the statistics at the end of a decoded frame, as in
+// FrameStatistics() of the legacy parser.
+// - Frame with less than 100 bytes: divide the stored statistics of the last
+//   invisible frame by max(1, frame distance - 2), and use them for this frame.
+//   The division is done on the stored statistics, so it repeats for each such
+//   frame. Without an invisible frame so far, the stored statistics are zero.
+// - Invisible frame: store its statistics, and reset the frame distance.
+// - Other frames: increment the frame distance.
+static void vp_legacy_frame_stats(VP9Context *s, SharedFrameInfo *sf, int pkt_size)
+{
+    SharedFrameInfo *hidden = &s->vp_hidden_frame_stats;
+
+    if (pkt_size < 100) {
+        s->vp_hidden_frame_distance = FFMAX(1, s->vp_hidden_frame_distance - 2);
+        apply_frame_distance_division(hidden, s->vp_hidden_frame_distance);
+        copy_shared_frame_stats(sf, hidden);
+        sf->is_short_frame = 1;
+        sf->frame_distance = s->vp_hidden_frame_distance;
+    } else if (s->s.h.invisible) {
+        copy_shared_frame_stats(hidden, sf);
+        hidden->is_hidden = 1;
+        s->vp_hidden_frame_distance = 0;
+        sf->is_hidden = 1;
+    } else {
+        s->vp_hidden_frame_distance++;
     }
 }
 #endif
@@ -1253,12 +1292,22 @@ static void decode_sb(VP9TileData *td, int row, int col, VP9Filter *lflvl,
             }
         } else if (vpx_rac_get_prob_branchy(td->c, p[1])) {
             bp = PARTITION_SPLIT;
+#if VP_MV_POC_NORMALIZATION
+            // videoparser: the legacy parser adds half of the block area at the
+            // bottom edge to the next block
+            td->vp_blk_cnt4x4 += 2 * (1 << (3 - bl)) * (1 << (3 - bl));
+#endif
             decode_sb(td, row, col, lflvl, yoff, uvoff, bl + 1);
             decode_sb(td, row, col + hbs, lflvl,
                       yoff + 8 * hbs * bytesperpixel,
                       uvoff + (8 * hbs * bytesperpixel >> s->ss_h), bl + 1);
         } else {
             bp = PARTITION_H;
+#if VP_MV_POC_NORMALIZATION
+            // videoparser: the legacy parser adds half of the block area at the
+            // bottom edge to the next block
+            td->vp_blk_cnt4x4 += ((1 << (4 - bl)) * (1 << (4 - bl))) >> 1;
+#endif
             ff_vp9_decode_block(td, row, col, lflvl, yoff, uvoff, bl, bp);
         }
     } else if (row + hbs < s->rows) { // FIXME why not <=?
@@ -1741,28 +1790,16 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
         vp_set_repeated_frame_stats(frame);
 
 #if VP_MV_POC_NORMALIZATION
-        // videoparser: Handle show_existing_frame (short frame) in legacy mode
-        // The legacy parser treats frames with pkt->size < 100 as "short frames"
-        // that display previously decoded (invisible) frames.
-        // For these frames, we need to:
-        // 1. Copy the saved hidden frame stats
-        // 2. Apply FrameDistance normalization
-        if (pkt->size < 100 && s->vp_hidden_stats_valid) {
+        // videoparser: The legacy parser does not update the statistics of a
+        // shown existing frame, and reports the zero motion statistics that
+        // the repeated frame had before it was decoded
+        vp_legacy_pts(s, pkt);
+        {
             SharedFrameInfo *sf = videoparser_get_shared_frame_info(frame);
             if (sf) {
-                // Legacy: FrameDistance = max(1, FrameDistance - 2)
-                int fd = s->vp_hidden_frame_distance - 2;
-                if (fd < 1) fd = 1;
-
-                // Copy stats from hidden frame
-                copy_shared_frame_stats(sf, &s->vp_hidden_frame_stats);
-
-                // Apply FrameDistance division (legacy normalization)
-                apply_frame_distance_division(sf, fd);
-
-                // Mark as short frame
+                SharedFrameInfo zero = { 0 };
+                copy_shared_frame_stats(sf, &zero);
                 sf->is_short_frame = 1;
-                sf->frame_distance = fd;
             }
         }
 #endif
@@ -1787,6 +1824,17 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     s->s.frames[CUR_FRAME].frame_header = s->frame_header;
 
     f = s->s.frames[CUR_FRAME].tf.f;
+#if VP_MV_POC_NORMALIZATION
+    // videoparser: timestamp of the frame for the legacy frame distance
+    {
+        SharedFrameInfo *sf = videoparser_get_shared_frame_info(f);
+        int64_t pts = vp_legacy_pts(s, pkt);
+        if (sf)
+            sf->pts = pts;
+        for (i = 0; i < s->active_tile_cols; i++)
+            s->td[i].vp_blk_cnt4x4 = 0;
+    }
+#endif
     if (s->s.h.keyframe)
         f->flags |= AV_FRAME_FLAG_KEY;
     else
@@ -1964,38 +2012,19 @@ finish:
     for (int i = 0; i < 8; i++)
         ff_progress_frame_replace(&s->s.refs[i], &s->next_refs[i]);
 
+#if VP_MV_POC_NORMALIZATION
+    {
+        SharedFrameInfo *sf = videoparser_get_shared_frame_info(s->s.frames[CUR_FRAME].tf.f);
+        if (sf)
+            vp_legacy_frame_stats(s, sf, pkt->size);
+    }
+#endif
+
     if (!s->s.h.invisible) {
         if ((ret = av_frame_ref(frame, s->s.frames[CUR_FRAME].tf.f)) < 0)
             return ret;
         *got_frame = 1;
     }
-
-#if VP_MV_POC_NORMALIZATION
-    // videoparser: Handle hidden frame accumulation (legacy mode)
-    // After frame decode, handle the stats for invisible/visible frames:
-    // - Invisible frames: Save stats to global buffer, reset FrameDistance
-    // - Visible frames: Increment FrameDistance
-    {
-        AVFrame *cur_frame = s->s.frames[CUR_FRAME].tf.f;
-        SharedFrameInfo *sf = videoparser_get_shared_frame_info(cur_frame);
-
-        if (sf) {
-            if (s->s.h.invisible) {
-                // Invisible frame: Save stats for later use by show_existing_frame
-                copy_shared_frame_stats(&s->vp_hidden_frame_stats, sf);
-                s->vp_hidden_frame_stats.is_hidden = 1;
-                s->vp_hidden_frame_distance = 0;
-                s->vp_hidden_stats_valid = 1;
-
-                // Mark the current frame's SharedFrameInfo as hidden
-                sf->is_hidden = 1;
-            } else {
-                // Visible frame: Increment FrameDistance
-                s->vp_hidden_frame_distance++;
-            }
-        }
-    }
-#endif
 
     // videoparser
     // y-ac qp, (y-dc qp and uv qp are disregarded)
@@ -2025,12 +2054,6 @@ static av_cold void vp9_decode_flush(AVCodecContext *avctx)
     ff_cbs_fragment_reset(&s->current_frag);
     ff_cbs_flush(s->cbc);
 
-#if VP_MV_POC_NORMALIZATION
-    // videoparser: Reset hidden frame state on flush
-    s->vp_hidden_frame_distance = 0;
-    s->vp_hidden_stats_valid = 0;
-#endif
-
     if (FF_HW_HAS_CB(avctx, flush))
         FF_HW_SIMPLE_CALL(avctx, flush);
 }
@@ -2042,6 +2065,7 @@ static av_cold int vp9_decode_init(AVCodecContext *avctx)
 
     s->last_bpp = 0;
     s->s.h.filter.sharpness = -1;
+    s->vp_legacy_next_pts = AV_NOPTS_VALUE; // videoparser
 
     ret = ff_cbs_init(&s->cbc, AV_CODEC_ID_VP9, avctx);
     if (ret < 0)

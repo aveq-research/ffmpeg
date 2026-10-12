@@ -31,6 +31,11 @@
 #include "vp9dec.h"
 #include "vpx_rac.h"
 
+// videoparser: Legacy mode replicates the motion statistics of the legacy parser
+#ifndef VP_MV_POC_NORMALIZATION
+#define VP_MV_POC_NORMALIZATION 0
+#endif
+
 static av_always_inline void setctx_2d(uint8_t *ptr, int w, int h,
                                        ptrdiff_t stride, int v)
 {
@@ -1314,6 +1319,13 @@ void ff_vp9_decode_block(VP9TileData *td, int row, int col,
     td->max_mv.x = 128 + (s->cols - col - w4) * 64;
     td->max_mv.y = 128 + (s->rows - row - h4) * 64;
 
+#if VP_MV_POC_NORMALIZATION
+    // videoparser: block area in 4x4 units as counted by the legacy parser
+    // (4 for all blocks below 8x8)
+    td->vp_blk_cnt4x4 += 256 >> ((((bs - (bp == PARTITION_SPLIT)) / 3) << 1) +
+                                 (bp == PARTITION_H || bp == PARTITION_V));
+#endif
+
     if (s->pass < 2) {
         b->bs = bs;
         b->bl = bl;
@@ -1390,6 +1402,9 @@ void ff_vp9_decode_block(VP9TileData *td, int row, int col,
 
         // videoparser: runs once per block (pass 0, or the first of two passes)
         vp_update_block_stats(s, b, f, row, col, w4, h4, has_residual);
+#if VP_MV_POC_NORMALIZATION
+        ff_vp9_vp_legacy_block_mv_stats(td);
+#endif
 
         if (s->pass == 1) {
             s->td[0].b++;

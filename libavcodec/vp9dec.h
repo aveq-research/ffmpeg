@@ -92,6 +92,10 @@ typedef struct VP9Block {
     enum BlockLevel bl;
     enum BlockPartition bp;
     uint8_t vp_mvd_coded; // videoparser: block has a non-zero coded motion vector difference
+    // videoparser (legacy mode): coded motion vector difference of the first
+    // reference, and number of non-zero MV joints, per sub-block
+    VP9mv vp_mvd[4];
+    uint8_t vp_coded_mv[4];
 } VP9Block;
 
 typedef struct VP9TileData VP9TileData;
@@ -173,11 +177,12 @@ typedef struct VP9Context {
 
     int webm_alpha_warned; ///< warn once about unsupported WebM alpha
 
-    // videoparser: statistics of the last invisible frame (legacy mode), for
-    // the show_existing_frame packet that displays it
+    // videoparser (legacy mode): statistics of the last invisible frame, which
+    // replace the statistics of frames with less than 100 bytes
     SharedFrameInfo vp_hidden_frame_stats;
     int vp_hidden_frame_distance;
-    int vp_hidden_stats_valid;  ///< Whether vp_hidden_frame_stats has valid data
+    // videoparser (legacy mode): end time of the previous packet
+    int64_t vp_legacy_next_pts;
 } VP9Context;
 
 struct VP9TileData {
@@ -239,6 +244,9 @@ struct VP9TileData {
     DECLARE_ALIGNED(64, uint8_t, tmp_y)[64 * 64 * 2];
     DECLARE_ALIGNED(64, uint8_t, tmp_uv)[2][64 * 64 * 2];
     struct { int x, y; } min_mv, max_mv;
+    // videoparser (legacy mode): area of the next block in 4x4 units, as
+    // counted by the legacy parser
+    int vp_blk_cnt4x4;
     int16_t *block_base, *block, *uvblock_base[2], *uvblock[2];
     uint8_t *eob_base, *uveob_base[2], *eob, *uveob[2];
 
@@ -254,6 +262,10 @@ struct VP9TileData {
 };
 
 void ff_vp9_fill_mv(VP9TileData *td, VP9mv *mv, int mode, int sb);
+
+// videoparser (legacy mode): add the motion vectors of the current block to the
+// frame statistics, after its skip flag is final
+void ff_vp9_vp_legacy_block_mv_stats(VP9TileData *td);
 
 void ff_vp9_adapt_probs(VP9Context *s);
 
