@@ -2864,7 +2864,17 @@ static int hls_coding_unit(HEVCLocalContext *lc, const HEVCContext *s,
     }
 
     // videoparser
+#if VP_MV_POC_NORMALIZATION
+    // Legacy mode: count the QP like the legacy parser (MbStatistcsHEVC), once
+    // per minimum coding block of the CU, so that the average is weighted by
+    // area, and leave out skipped CUs (their QP is only the predicted QP),
+    // except the first CU of the frame
+    if (lc->cu.pred_mode != MODE_SKIP || (x0 == 0 && y0 == 0))
+        videoparser_shared_frame_info_update_qp_weighted(
+            s->cur_frame->f, lc->qp_y, 1U << (2 * (log2_cb_size - log2_min_cb_size)));
+#else
     videoparser_shared_frame_info_update_qp(s->cur_frame->f, lc->qp_y);
+#endif
 
     // videoparser: Count the CU as skipped if cu_skip_flag is set, and as coded
     // if it is intra (including PCM) or has at least one cbf set. Only coded
@@ -3829,6 +3839,17 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
         s->cur_frame->f->flags |= AV_FRAME_FLAG_KEY;
     else
         s->cur_frame->f->flags &= ~AV_FRAME_FLAG_KEY;
+
+#if VP_MV_POC_NORMALIZATION
+    // videoparser: in legacy mode, is_idr follows the NAL unit type, as in the
+    // legacy parser (IsIDR = IS_IDR(s)). CRA and BLA pictures are key frames,
+    // but do not start a new GOP for P.1204.3.
+    {
+        SharedFrameInfo *sf = videoparser_get_shared_frame_info(s->cur_frame->f);
+        if (sf)
+            sf->is_idr_picture = IS_IDR(s);
+    }
+#endif
 
     s->cur_frame->needs_fg = ((s->sei.common.film_grain_characteristics &&
                                s->sei.common.film_grain_characteristics->present) ||

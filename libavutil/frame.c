@@ -126,11 +126,17 @@ static SharedFrameInfo *videoparser_init_shared_frame_info(AVFrame *frame) {
     sf->qp_coded_avg = NAN;
     sf->qp_coded_stdev = NAN;
     sf->is_all_skip = 0;
+    sf->is_idr_picture = -1;
 
     return sf;
 }
 
 void videoparser_shared_frame_info_update_qp(AVFrame *frame, uint32_t qp) {
+    videoparser_shared_frame_info_update_qp_weighted(frame, qp, 1);
+}
+
+void videoparser_shared_frame_info_update_qp_weighted(AVFrame *frame, uint32_t qp,
+                                                      uint32_t weight) {
     SharedFrameInfo *sf = videoparser_get_shared_frame_info(frame);
 
     // Update initial QP if this is the first one
@@ -143,14 +149,14 @@ void videoparser_shared_frame_info_update_qp(AVFrame *frame, uint32_t qp) {
     sf->qp_max = FFMAX(sf->qp_max, qp);
 
     // Update overall stats
-    sf->qp_sum += qp;
-    sf->qp_sum_sqr += qp * qp;
-    sf->qp_cnt++;
+    sf->qp_sum += qp * weight;
+    sf->qp_sum_sqr += qp * qp * weight;
+    sf->qp_cnt += weight;
 
     // TODO define black border stats, right now they are equal to the overall stats
-    sf->qp_sum_bb += qp;
-    sf->qp_sum_sqr_bb += qp * qp;
-    sf->qp_cnt_bb++;
+    sf->qp_sum_bb += qp * weight;
+    sf->qp_sum_sqr_bb += qp * qp * weight;
+    sf->qp_cnt_bb += weight;
 }
 
 void videoparser_shared_frame_info_update_blocks(AVFrame *frame, int area,

@@ -114,6 +114,9 @@ typedef struct SharedFrameInfo {
   double qp_coded_stdev; /**< Standard deviation of the QP of coded blocks;
                             NaN without coded blocks */
   int is_all_skip; /**< 1 for a non-I frame in which all blocks are skipped */
+  int is_idr_picture; /**< 1 for an IDR picture, 0 for another picture, -1 if
+                         the decoder does not set it (legacy mode HEVC only:
+                         CRA and BLA pictures are key frames, but not IDR) */
 } SharedFrameInfo;
 
 #endif /* AVUTIL_VIDEOPARSER_H */

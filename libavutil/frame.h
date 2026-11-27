@@ -867,6 +867,17 @@ SharedFrameInfo *videoparser_get_final_shared_frame_info(AVFrame *frame);
 void videoparser_shared_frame_info_update_qp(AVFrame *frame, uint32_t qp);
 
 /**
+ * @brief Update the QP statistics for the shared frame info with a block that
+ * counts several times, e.g. once per unit of its area.
+ *
+ * @param frame The frame to update the QP statistics for.
+ * @param qp The QP value to update the statistics with.
+ * @param weight How often the QP value counts.
+ */
+void videoparser_shared_frame_info_update_qp_weighted(AVFrame *frame, uint32_t qp,
+                                                      uint32_t weight);
+
+/**
  * @brief Add a block to the block counts of the shared frame info.
  *
  * @param frame The frame the block belongs to.
